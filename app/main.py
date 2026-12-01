@@ -3,29 +3,54 @@
 答题卡背面考号看不清时，阅卷员照常录分：
 - 正面按考号录分，背面按扫描编号录分；
 - 每张背面登记至多 8 个候选考号，填错可整体改填；
+- 录完一叠答题卡可按批（至多 120 张）一次上传补录背分，回执按批号入库，
+  同批号同内容重发直接读回原回执；
 - 查询传入及格线，按候选把两面一一配齐后给出每个考号的结论。
 """
 
 from __future__ import annotations
 
+import math
 import os
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, HTTPException, Path, Query, Request
-from fastapi.responses import RedirectResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
-from .db import MAX_CANDIDATES, CapacityError, Database, UnknownCandidateError
+from .db import (
+    MAX_BATCH_ITEMS,
+    MAX_CANDIDATES,
+    BatchConflictError,
+    CapacityError,
+    Database,
+    UnknownCandidateError,
+    canonical_batch_items,
+)
 from .screening import compute_screening
 
 NameStr = Annotated[str, Path(min_length=1, max_length=64)]
+
+
+def _json_safe(obj):
+    """把错误详情中的非有限浮点（NaN/Inf）替换为字符串，保证 422 响应可序列化。"""
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return repr(obj)
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
 
 
 # ---------- 请求 / 响应模型 ----------
 
 class ScoreBody(BaseModel):
     score: float | None = Field(
-        default=None, ge=0, description="分数；null 表示只登记、暂不录分（再次提交可更正）"
+        default=None, ge=0, allow_inf_nan=False,
+        description="分数（非负有限数）；null 表示只登记、暂不录分（再次提交可更正）",
     )
 
 
@@ -35,6 +60,28 @@ class CandidatesBody(BaseModel):
         max_length=MAX_CANDIDATES,
         description=f"候选考号，至多 {MAX_CANDIDATES} 个，整体替换（填错可改）",
     )
+
+
+class BackScoreBatchItem(BaseModel):
+    scan_id: str = Field(min_length=1, max_length=64, description="背面扫描编号")
+    score: float = Field(ge=0, allow_inf_nan=False, description="非负有限分数")
+
+
+class BackScoreBatchBody(BaseModel):
+    items: list[BackScoreBatchItem] = Field(
+        min_length=1,
+        max_length=MAX_BATCH_ITEMS,
+        description=f"补录清单，一批至多 {MAX_BATCH_ITEMS} 张；扫描号互不重复",
+    )
+
+
+class BackScoreBatchReceipt(BaseModel):
+    exam_id: str
+    batch_id: str
+    filled: list[str] = Field(description="补录成功的扫描号")
+    already_scored: list[str] = Field(description="已有分数（未覆盖）的扫描号")
+    unregistered: list[str] = Field(description="未登记的扫描号")
+    replayed: bool = Field(description="true 表示同批号同内容重发，读回的是原回执")
 
 
 class FrontResult(BaseModel):
@@ -90,6 +137,17 @@ def create_app(db: Database) -> FastAPI:
     app.state.db = db
     # 测试钩子：快照读取之后、推算之前调用（默认空），用于验证快照隔离。
     app.state.after_snapshot_hook = None
+    # 测试钩子：批量补录校验清单之后、提交事务之前调用（默认空），
+    # 用于验证"校验后他人抢先录分"时提交事务内的权威分类。
+    app.state.batch_before_commit_hook = None
+
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_handler(request: Request, exc: RequestValidationError):
+        # 默认处理在错误详情含 NaN/Inf 输入时无法序列化，先清洗再返回
+        return JSONResponse(
+            status_code=422,
+            content={"detail": _json_safe(jsonable_encoder(exc.errors()))},
+        )
 
     @app.get("/", include_in_schema=False)
     def root():
@@ -148,6 +206,68 @@ def create_app(db: Database) -> FastAPI:
             "scan_id": scan_id,
             "candidates": body.candidates,
         }
+
+    @app.put(
+        "/exams/{exam_id}/back-score-batches/{batch_id}",
+        response_model=BackScoreBatchReceipt,
+        tags=["batch"],
+    )
+    def put_back_score_batch(
+        body: BackScoreBatchBody,
+        exam_id: NameStr,
+        batch_id: NameStr,
+        request: Request,
+    ):
+        """批量补录背面分数（录完一叠答题卡一次上传，同场一批至多 120 张）。
+
+        只给已登记且缺分的背页补分；回执分列 补录成功 / 已有分数 / 未登记。
+        本批新增分数与回执一次提交，失败时都不落库；考试详情与补考筛查只能
+        看到整批提交前或提交后的分数。同场同批号重发：清单（扫描号+分数）
+        相同就直接读回原回执（顺序可变，重启后、他站持写锁时都能读回）；
+        同号换内容则退回 409。
+        """
+        items = [(it.scan_id, it.score) for it in body.items]
+        scan_ids = [s for s, _ in items]
+        if len(set(scan_ids)) != len(scan_ids):
+            raise HTTPException(status_code=422, detail="扫描号存在重复")
+        canonical = canonical_batch_items(items)
+        # 先只读查批：已提交过的批次直接读回或退回（他站持写锁时也能读）
+        stored = db.get_back_score_batch(exam_id, batch_id)
+        if stored is not None:
+            if stored["items_json"] == canonical:
+                return BackScoreBatchReceipt(
+                    exam_id=exam_id, batch_id=batch_id, **stored["receipt"], replayed=True
+                )
+            raise HTTPException(
+                status_code=409, detail=f"批号 {batch_id!r} 已存在且清单内容不同"
+            )
+        # 校验清单：只读快照、不持写锁，期间其他工位照常录分；
+        # 权威分类在提交事务内重做，校验后被他人抢先录分的背页归为已有分数。
+        db.check_back_scores(exam_id, scan_ids)
+        hook = request.app.state.batch_before_commit_hook
+        if hook is not None:
+            hook()
+        try:
+            receipt, replayed = db.apply_back_score_batch(exam_id, batch_id, items)
+        except BatchConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        return BackScoreBatchReceipt(
+            exam_id=exam_id, batch_id=batch_id, **receipt, replayed=replayed
+        )
+
+    @app.get(
+        "/exams/{exam_id}/back-score-batches/{batch_id}",
+        response_model=BackScoreBatchReceipt,
+        tags=["batch"],
+    )
+    def get_back_score_batch(exam_id: NameStr, batch_id: NameStr):
+        """读回某批已提交的回执（核对用；他站持写锁时也能读）。"""
+        stored = db.get_back_score_batch(exam_id, batch_id)
+        if stored is None:
+            raise HTTPException(status_code=404, detail="批次不存在")
+        return BackScoreBatchReceipt(
+            exam_id=exam_id, batch_id=batch_id, **stored["receipt"], replayed=True
+        )
 
     @app.get("/exams/{exam_id}", tags=["query"])
     def get_exam(exam_id: NameStr):

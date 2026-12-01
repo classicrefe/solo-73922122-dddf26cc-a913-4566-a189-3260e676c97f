@@ -50,3 +50,29 @@ curl -s "$BASE/exams/conflict-demo/screening?passline=60" | pp
 
 echo; echo "== 9. 冲突后已录分照留（查看考试数据） =="
 curl -s "$BASE/exams/conflict-demo" | pp
+
+echo; echo "== 10. 批量补录演示：登记 3 个考号与 3 张背页，T02 人工已录 8 分 =="
+curl -s -X DELETE "$BASE/exams/batch-demo" >/dev/null || true
+curl -s -X PUT "$BASE/exams/batch-demo/fronts/C01" -H 'Content-Type: application/json' -d '{"score": 45}' >/dev/null
+curl -s -X PUT "$BASE/exams/batch-demo/fronts/C02" -H 'Content-Type: application/json' -d '{"score": 45}' >/dev/null
+curl -s -X PUT "$BASE/exams/batch-demo/fronts/C03" -H 'Content-Type: application/json' -d '{"score": 30}' >/dev/null
+curl -s -X PUT "$BASE/exams/batch-demo/backs/T01/candidates" -H 'Content-Type: application/json' -d '{"candidates": ["C01"]}' >/dev/null
+curl -s -X PUT "$BASE/exams/batch-demo/backs/T02/candidates" -H 'Content-Type: application/json' -d '{"candidates": ["C02"]}' >/dev/null
+curl -s -X PUT "$BASE/exams/batch-demo/backs/T03/candidates" -H 'Content-Type: application/json' -d '{"candidates": ["C03"]}' >/dev/null
+curl -s -X PUT "$BASE/exams/batch-demo/backs/T02/score" -H 'Content-Type: application/json' -d '{"score": 8}' >/dev/null
+
+echo; echo "== 11. 一批上传 4 个扫描号：T01/T03 补录成功、T02 已有分数（不覆盖）、T99 未登记 =="
+curl -s -X PUT "$BASE/exams/batch-demo/back-score-batches/BATCH-01" -H 'Content-Type: application/json' \
+  -d '{"items": [{"scan_id": "T01", "score": 20}, {"scan_id": "T02", "score": 99}, {"scan_id": "T03", "score": 25}, {"scan_id": "T99", "score": 15}]}' | pp
+
+echo; echo "== 12. 同批号同内容重发（顺序打乱）：直接读回原回执 replayed=true =="
+curl -s -X PUT "$BASE/exams/batch-demo/back-score-batches/BATCH-01" -H 'Content-Type: application/json' \
+  -d '{"items": [{"scan_id": "T99", "score": 15}, {"scan_id": "T03", "score": 25}, {"scan_id": "T01", "score": 20}, {"scan_id": "T02", "score": 99}]}' | pp
+
+echo; echo "== 13. 同批号换内容：退回 409 =="
+curl -s -X PUT "$BASE/exams/batch-demo/back-score-batches/BATCH-01" -H 'Content-Type: application/json' \
+  -d '{"items": [{"scan_id": "T01", "score": 21}]}' | pp
+
+echo; echo "== 14. 读回 BATCH-01 回执 + 整批提交后的筛查结果（C01 通过、C02/C03 补考） =="
+curl -s "$BASE/exams/batch-demo/back-score-batches/BATCH-01" | pp
+curl -s "$BASE/exams/batch-demo/screening?passline=60" | pp
