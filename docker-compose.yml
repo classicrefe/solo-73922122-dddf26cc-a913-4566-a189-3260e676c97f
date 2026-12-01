@@ -1,0 +1,13 @@
+services:
+  screening:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      APP_DB: /data/screening.db
+    volumes:
+      - screening-data:/data
+    restart: unless-stopped
+
+volumes:
+  screening-data:
